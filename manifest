@@ -1,6 +1,8 @@
 package_sets:
   - github: rock-core/rock-package_set
   - github: rock-simulation/package_set
+    branch: pybob2
+  - github: rock-cpp/package_set
 
 layout:
   - rock.simulation

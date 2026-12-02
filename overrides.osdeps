@@ -1,0 +1,11 @@
+# OS dependency overrides. The main buildconf is loaded after all package
+# sets, so definitions here replace the ones from the package sets.
+
+# Qt4 is not packaged for current Ubuntu releases (the rock-core/qt4 PPA only
+# covers focal and noble). All packages in this build depend on qt4 optionally
+# and fall back to Qt5, so declaring it nonexistent drops the dependency
+# instead of failing the osdeps install.
+qt4: nonexistent
+qt4-opengl: nonexistent
+qt4-webkit: nonexistent
+qt-designer: nonexistent
