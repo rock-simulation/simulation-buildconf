@@ -435,7 +435,12 @@ module AutoprojYAML
         # Separate method so that each block captures its own hook spec
         def register_package_hook(pkg, phase, hook, ctx)
             case phase
-            when "post_import" then pkg.post_import { run_package_hook(pkg, phase, hook, ctx) }
+            # autoproj runs post_import blocks for every checked-out package
+            # each time it loads the workspace (show, envsh, build). The hook
+            # runs only after a checkout or an update run, which is what
+            # autobuild's updated? records.
+            when "post_import"
+                pkg.post_import { run_package_hook(pkg, phase, hook, ctx) if pkg.updated? }
             when "post_install" then pkg.post_install { run_package_hook(pkg, phase, hook, ctx) }
             end
         end

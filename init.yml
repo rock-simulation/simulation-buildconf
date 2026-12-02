@@ -1,8 +1,6 @@
 format: 1
 
 git_servers:
-  gitorious: {host: gitorious.org}
-  spacegit: {host: git.hb.dfki.de}
   github: {host: github.com, http_url: https://github.com}
 
 environment:
