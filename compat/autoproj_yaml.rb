@@ -17,6 +17,10 @@
 # apply_osdep_overrides and apply_build_types).
 #
 # The Python tool reads the YAML files directly and ignores these Ruby files.
+#
+# Vendored copy: do not edit it in a package set or buildconf (the master copy
+# is compat/autoproj_yaml.rb in the pybob2 repository). To change a package
+# set, edit its .yml files.
 
 require "yaml"
 require "open3"
