@@ -9,3 +9,9 @@ layout:
   - tools/pybob2
 
 exclude_packages:
+  # ODE 0.12. rock.simulation also has simulation/ode-16 (needed by
+  # simulation/mars/sim); both install into the same prefix, and whichever
+  # installs last wins. Nothing here needs 0.12 (it is only the source
+  # fallback for the external/ode osdep). Entries are regexps, hence the
+  # anchors: a plain simulation/ode would also exclude simulation/ode-16.
+  - "^simulation/ode$"
