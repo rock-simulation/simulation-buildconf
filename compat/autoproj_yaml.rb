@@ -62,7 +62,8 @@ module AutoprojYAML
 
     OPTIONS_KEYS = %w[format options defaults].freeze
     OPTION_KEYS = %w[type default values doc read_from_env].freeze
-    INIT_KEYS = %w[format computed git_servers environment ignore hooks].freeze
+    INIT_KEYS = %w[format computed git_servers environment ignore hooks
+                   displayed_error_line_count].freeze
     PACKAGES_KEYS = %w[format packages metapackages].freeze
     # a metapackage entry in its mapping form (the list form gives packages only)
     METAPACKAGE_KEYS = %w[packages weak].freeze
@@ -191,6 +192,12 @@ module AutoprojYAML
             return unless File.file?(file)
 
             data = read_yaml(file, INIT_KEYS, "options" => "options.yml")
+            if data.key?("displayed_error_line_count")
+                # autobuild's global setting: the init.yml loaded last wins
+                # (the buildconf's, loaded again after the package sets')
+                Autobuild.displayed_error_line_count =
+                    error_line_count(data["displayed_error_line_count"], file)
+            end
             ctx = Context.new(pkg_set, dir, file)
 
             apply_computed(data["computed"] || {}, ctx)
@@ -207,6 +214,16 @@ module AutoprojYAML
                 specs.map { |spec| [hook, check_hook_spec(spec, ctx), ctx] }
             end
             register_command_hooks
+        end
+
+        # init.yml's displayed_error_line_count: a positive integer, or all
+        # (any case) for autobuild's 'ALL'
+        def error_line_count(value, file)
+            return "ALL" if value.kind_of?(String) && value.casecmp?("all")
+            return value if value.kind_of?(Integer) && value > 0
+
+            raise FormatError.new("displayed_error_line_count can only be a positive integer "\
+                                  "or 'ALL' (or all), got #{value.inspect}", file)
         end
 
         # Called from the package set's packages.autobuild

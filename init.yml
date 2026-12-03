@@ -7,3 +7,5 @@ environment:
   set: {USE_QT5: "true"}
   add_path: {PATH: /usr/lib/ccache/}
   inherit: [CMAKE_PREFIX_PATH]
+
+displayed_error_line_count: all
