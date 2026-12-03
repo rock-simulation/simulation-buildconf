@@ -2,9 +2,17 @@
 # locally override version control information.
 
 overrides:
-#   - control/urdfdom:
-#       url: https://github.com/rock-simulation/urdfdom.git
-#   - control/urdfdom_headers:
-#       url: https://github.com/rk-simulation/urdfdom_headers.git
-  - base/console_bridge:
-      url: https://github.com/rock-simulation/console_bridge.git
+  # Disabled 2026-12-03: the rock-simulation forks are 2015-era (urdfdom 0.4,
+  # console_bridge without CONSOLE_BRIDGE_log* macros or a
+  # console_bridge::console_bridge target) and break the package set's
+  # urdfdom 5.0.2 / urdfdom_headers 2.0.0 ("console_bridge/console.h: No such
+  # file"). Overrides only replace the url, so the package set's
+  # branch: rolling / tag: 5.0.2 would still apply, and the urdfdom forks have
+  # neither. The package set's default base/console_bridge (rock-core shim
+  # over base/logging) is what urdfdom 5.0.2 expects.
+  # - control/urdfdom:
+  #      url: https://github.com/rock-simulation/urdfdom.git
+  # - control/urdfdom_headers:
+  #      url: https://github.com/rock-simulation/urdfdom_headers.git
+  # - base/console_bridge:
+  #     url: https://github.com/rock-simulation/console_bridge.git

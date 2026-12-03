@@ -14,14 +14,16 @@
 # options.yml and init.yml.
 #
 # It also applies the buildconf's autoproj/settings.yml (see
-# apply_osdep_overrides and apply_build_types) and the switches of its
+# apply_cmake_settings, apply_osdep_overrides and apply_build_types) and the
+# switches of its
 # autoproj/package_defaults.yml (see load_package_defaults and
 # apply_package_defaults).
 #
 # The Python tool reads the YAML files directly and ignores these Ruby files.
 #
 # Vendored copy: do not edit it in a package set or buildconf (the master copy
-# is compat/autoproj_yaml.rb in the pybob2 repository). To change a package
+# is python/pybob2/data/compat/autoproj_yaml.rb in the pybob2 repository,
+# installed with pybob2 as package data). To change a package
 # set, edit its .yml files.
 
 require "yaml"
@@ -58,10 +60,12 @@ module AutoprojYAML
         "import" => :import_package
     }.freeze
 
-    OPTIONS_KEYS = %w[format options].freeze
+    OPTIONS_KEYS = %w[format options defaults].freeze
     OPTION_KEYS = %w[type default values doc read_from_env].freeze
     INIT_KEYS = %w[format computed git_servers environment ignore hooks].freeze
     PACKAGES_KEYS = %w[format packages metapackages].freeze
+    # a metapackage entry in its mapping form (the list form gives packages only)
+    METAPACKAGE_KEYS = %w[packages weak].freeze
     PACKAGE_KEYS = %w[
         name type when move_to depends_on optional_depends_on provides
         default replaces_osdeps environment cmake autotools ruby tests doc hooks
@@ -72,11 +76,30 @@ module AutoprojYAML
     # $PACKAGE_BASENAME describes one repository that holds several packages.
     SHARED_ENTRY = %r{\A\^([\w/-]+)/\.\*\z}.freeze
     PACKAGE_HOOKS = %w[post_import post_install].freeze
-    INIT_HOOKS = %w[init].freeze
+    # post_update and post_build: autoproj's post_command hooks :update and
+    # :build (CLI::Main.register_post_command_hook), run after the command
+    COMMAND_HOOKS = { "post_update" => :update, "post_build" => :build }.freeze
+    INIT_HOOKS = (%w[init] + COMMAND_HOOKS.keys).freeze
+    # AUTOPROJ_START_DIR: the directory autoproj was started from, its
+    # working directory (autoproj never changes it); nil when it is gone
+    START_DIR = begin
+        Dir.pwd
+    rescue SystemCallError
+        nil
+    end
     SETTINGS_FILE = "settings.yml"
-    SETTINGS_KEYS = %w[osdep_overrides build_type].freeze
+    SETTINGS_KEYS = %w[osdep_overrides build_type cmake].freeze
+    CMAKE_SETTINGS = %w[show_make_messages delete_obsolete_files_in_prefix].freeze
+    # autoproj's Configuration predicates (Autoproj.config.<name>?, i.e.
+    # config.get(name, default)) and their built-in defaults: the value a
+    # settings.yml cmake: {config: <name>} reads when nothing sets one
+    CONFIG_PREDICATE_DEFAULTS = {
+        "separate_prefixes" => false, "isolate_ruby_shims" => false,
+        "randomize_layout" => false, "prefer_indep_over_os_packages" => false,
+        "import_log_enabled" => true, "shell_helpers" => true
+    }.freeze
     PACKAGE_DEFAULTS_FILE = "package_defaults.yml"
-    PACKAGE_DEFAULTS_KEYS = %w[format switches].freeze
+    PACKAGE_DEFAULTS_KEYS = %w[format switches weak_metapackages].freeze
     SWITCH_KEYS = %w[doc default read_from_env packages].freeze
     RULE_FILTERS = %w[type name package_set].freeze
     RULE_KEYS = (RULE_FILTERS + %w[default]).freeze
@@ -97,27 +120,43 @@ module AutoprojYAML
 
     # Names of the options (options.yml) and computed values (init.yml, init
     # hooks). They are passed to hooks as AUTOPROJ_CONFIG_<NAME>.
-    @exported_config = []
+    @exported_config ||= []
     # Packages not defined because their when: condition is false
-    @disabled_packages = []
+    @disabled_packages ||= []
     # [package set, dir] of the shared repositories already checked
-    @checked_shared_repositories = []
+    @checked_shared_repositories ||= []
     # import dirs of shared repositories checked out or updated in this run
-    @shared_imported = []
+    @shared_imported ||= []
     # whether the buildconf's package_defaults.yml was looked for
-    @package_defaults_read = false
-    # the buildconf's package_defaults.yml: { file:, switches: [...] }
-    @package_defaults = nil
+    @package_defaults_read ||= false
+    # the buildconf's package_defaults.yml: { file:, switches: [...],
+    # weak_metapackages: [...] }
+    @package_defaults ||= nil
+    # metapackage name => the package set whose packages.yml created it
+    # (weak: is only for a set's own metapackages)
+    @metapackage_owners ||= {}
     # option name => the options.yml that declares it, switch name =>
     # package_defaults.yml (switches and options share one namespace)
-    @option_files = {}
-    @switch_files = {}
+    @option_files ||= {}
+    @switch_files ||= {}
     # package name => [default, switch, rule number], for the switches
     # that are on (set by apply_package_defaults)
-    @package_defaults_result = {}
+    @package_defaults_result ||= {}
+    # values the package sets set directly (options.yml defaults:): used
+    # when config.yml has none, never asked, never saved; and the package
+    # sets they were collected for
+    @package_values ||= {}
+    @package_values_of ||= nil
+    # settings.yml cmake: values that follow an option: setting => [option,
+    # file], resolved when autobuild reads the setting (CMakeConfigSettings)
+    @cmake_config_settings ||= {}
+    # package set name => [[hook, spec, ctx]] of its init.yml's post_update
+    # and post_build hooks, and whether they are registered with autoproj
+    @command_hooks ||= {}
+    @command_hooks_registered ||= false
 
     class << self
-        attr_reader :exported_config, :package_defaults, :package_defaults_result
+        attr_reader :exported_config, :package_defaults, :package_defaults_result, :package_values
 
         # --- entry points --------------------------------------------------
 
@@ -125,12 +164,22 @@ module AutoprojYAML
         # options.yml, then init.yml.
         def load_init(dir)
             pkg_set = Autoproj.current_package_set
+            # before any package is defined: CMake packages copy
+            # delete_obsolete_files_in_prefix when they are created
+            apply_cmake_settings(ws)
             # a buildconf whose init.rb is not the compat entry point: its
             # switches are declared before the first package set's options
             unless pkg_set.main? || @package_defaults_read
                 load_package_defaults(ws.manifest.main_package_set, ws.config_dir)
             end
             options_file = File.join(dir, "options.yml")
+            if pkg_set.main?
+                # the buildconf loads before the package sets are known: its
+                # own values before its options
+                apply_package_values(pkg_set, dir, options_file) if File.file?(options_file)
+            else
+                collect_package_values
+            end
             if File.file?(options_file)
                 data = read_yaml(options_file, OPTIONS_KEYS)
                 declare_options(data["options"] || {}, Context.new(pkg_set, dir, options_file))
@@ -146,11 +195,18 @@ module AutoprojYAML
 
             apply_computed(data["computed"] || {}, ctx)
             (data["git_servers"] || {}).each { |name, spec| git_server(name, spec, ctx) }
-            apply_global_environment(data["environment"] || {}, ctx)
+            apply_global_environment(data["environment"] || {}, ctx, init_yml: true)
             Array(data["ignore"]).each { |rx| Autobuild.ignore(Regexp.new(rx)) }
 
             hooks = check_keys(data["hooks"] || {}, INIT_HOOKS, file, "hooks")
             run_init_hook(hooks["init"], ctx) if hooks["init"]
+            # by name: the buildconf's init.rb is loaded more than once
+            @command_hooks[pkg_set.name] = COMMAND_HOOKS.keys.flat_map do |hook|
+                value = hooks[hook]
+                specs = value.kind_of?(Array) ? value : [value].compact
+                specs.map { |spec| [hook, check_hook_spec(spec, ctx), ctx] }
+            end
+            register_command_hooks
         end
 
         # Called from the package set's packages.autobuild
@@ -169,9 +225,48 @@ module AutoprojYAML
             apply_move_to(defined, ctx)
             # Packages switched off by a condition are dropped from
             # metapackages; any other unknown name is still an error.
-            (data["metapackages"] || {}).each do |name, pkgs|
-                metapackage(name, *(pkgs - @disabled_packages))
+            metapackages = data["metapackages"] || {}
+            raise FormatError.new("metapackages must be a mapping", file) unless metapackages.kind_of?(Hash)
+
+            metapackages.each do |name, pkgs|
+                where = "metapackage #{name}"
+                weak = nil
+                if pkgs.kind_of?(Hash)
+                    # mapping form: { packages: [...], weak: true|false }
+                    check_keys(pkgs, METAPACKAGE_KEYS, file, where)
+                    if pkgs.key?("weak")
+                        weak = pkgs["weak"]
+                        raise FormatError.new("#{where}: weak must be true or false", file) unless [true, false].include?(weak)
+
+                        check_own_metapackage(name.to_s, pkg_set, where, file)
+                    end
+                    pkgs = pkgs["packages"]
+                end
+                created = !Autoproj.workspace.manifest.find_metapackage(name)
+                meta = metapackage(name, *(Array(pkgs) - @disabled_packages))
+                @metapackage_owners[name.to_s] = pkg_set.name if created
+                meta.weak_dependencies = weak unless weak.nil?
             end
+        end
+
+        # weak: only for the set's own metapackages: its implicit ones
+        # (<set>, <set>.all) and those its packages.yml creates. Another
+        # set's metapackage is made weak in the buildconf's
+        # package_defaults.yml.
+        def check_own_metapackage(name, pkg_set, where, file)
+            return if [pkg_set.name, "#{pkg_set.name}.all"].include?(name)
+
+            manifest = Autoproj.workspace.manifest
+            return unless manifest.find_metapackage(name)
+
+            owner = @metapackage_owners[name]
+            return if owner == pkg_set.name
+
+            owner ||= manifest.each_package_set.find { |s| [s.name, "#{s.name}.all"].include?(name) }&.name
+            what = owner ? "the package set #{owner}'s" : "an existing"
+            raise FormatError.new("#{where}: weak is only for the package set's own metapackages, "\
+                                  "#{name} is #{what} metapackage; make it weak in the buildconf's "\
+                                  "package_defaults.yml (weak_metapackages: [#{name}])", file)
         end
 
         # --- settings.yml (buildconf) ---------------------------------------
@@ -188,6 +283,85 @@ module AutoprojYAML
                 raise FormatError.new(e.message, file)
             end
             [file, check_keys(data, SETTINGS_KEYS, file, "top level")]
+        end
+
+        # cmake: autobuild's CMake class settings, for every CMake package:
+        #
+        #   cmake:
+        #     show_make_messages: true               # Autobuild::CMake.show_make_messages
+        #     delete_obsolete_files_in_prefix: true  # Autobuild::CMake.delete_obsolete_files_in_prefix
+        #
+        # A key that is not given keeps autobuild's value. Called from every
+        # load_init, i.e. before the packages are defined.
+        #
+        # A value may also follow a configuration option:
+        #
+        #   delete_obsolete_files_in_prefix: {config: separate_prefixes}
+        #
+        # It is read when autobuild reads the setting: when a CMake package
+        # is defined (delete_obsolete_files_in_prefix) or built
+        # (show_make_messages); see resolve_cmake_config.
+        def apply_cmake_settings(ws)
+            file, data = read_settings(ws)
+            apply_cmake_values(data["cmake"], file)
+        end
+
+        # settings.yml's cmake: section (or the same values, from the oracle)
+        def apply_cmake_values(cmake, file)
+            return if cmake.nil?
+
+            check_keys(cmake, CMAKE_SETTINGS, file, "cmake").each do |key, value|
+                if value.kind_of?(Hash)
+                    name = check_keys(value, %w[config], file, "cmake: #{key}")["config"]
+                    unless name.kind_of?(String) && !name.empty?
+                        raise FormatError.new(
+                            "cmake: #{key}: config: expected the name of a boolean option", file)
+                    end
+
+                    Autobuild::CMake.send("#{key}=", false)
+                    unless Autobuild::CMake.singleton_class.include?(CMakeConfigSettings)
+                        Autobuild::CMake.singleton_class.prepend(CMakeConfigSettings)
+                    end
+                    @cmake_config_settings[key] = [name, file]
+                elsif [true, false].include?(value)
+                    Autobuild::CMake.send("#{key}=", value)
+                else
+                    raise FormatError.new(
+                        "cmake: #{key} must be true, false or {config: <option>}", file)
+                end
+            end
+        end
+
+        # The value of a cmake: {config: <option>} setting: the option's
+        # value, which must be a boolean; without a value, autoproj's
+        # built-in default of Autoproj.config.<option>? (separate_prefixes:
+        # false), and an error for any other undeclared option (as
+        # config.get(name) raises)
+        def resolve_cmake_config(key)
+            name, file = @cmake_config_settings.fetch(key)
+            config = ws.config
+            value =
+                if config.has_value_for?(name) || config.declared?(name)
+                    config.get(name)
+                elsif CONFIG_PREDICATE_DEFAULTS.key?(name)
+                    CONFIG_PREDICATE_DEFAULTS[name]
+                else
+                    raise FormatError.new("cmake: #{key}: {config: #{name}}: #{name} is not "\
+                                          "a declared option and has no value", file)
+                end
+            unless [true, false].include?(value)
+                raise FormatError.new("cmake: #{key}: {config: #{name}} needs a boolean option, "\
+                                      "#{name} is #{value.inspect}", file)
+            end
+            value
+        end
+
+        def cmake_config_setting?(key)
+            @cmake_config_settings.key?(key)
+        end
+
+        def forget_cmake_config_setting(key)
+            @cmake_config_settings.delete(key)
         end
 
         # osdep_overrides: maps OS dependency names to the source package(s)
@@ -327,7 +501,14 @@ module AutoprojYAML
                 declare_option(name, opt, ctx)
                 { name: name, rules: rules }
             end
-            @package_defaults = { file: file, switches: parsed }
+            weak = data["weak_metapackages"]
+            weak = [weak] if weak.kind_of?(String)
+            weak ||= []
+            unless weak.kind_of?(Array) && weak.all? { |n| n.kind_of?(String) }
+                raise FormatError.new("weak_metapackages must be a list of metapackage names", file)
+            end
+
+            @package_defaults = { file: file, switches: parsed, weak_metapackages: weak }
         end
 
         def parse_switch_rules(rules, where, file)
@@ -466,6 +647,7 @@ module AutoprojYAML
             end
 
             @package_defaults_result = {}
+            apply_weak_metapackages(manifest)
             active = active_switches(ws)
             return if active.empty?
 
@@ -498,6 +680,25 @@ module AutoprojYAML
             @package_defaults_result = decisions
         end
 
+        # weak_metapackages: applied once all package sets' packages are
+        # loaded, before autoproj first resolves the layout
+        # (WeakMetapackagesHook, warn: true), and again after the setup
+        # blocks and overrides.rb (apply_package_defaults), which it
+        # overrides. An unknown name is a warning: the set that defines it
+        # may not be part of this workspace.
+        def apply_weak_metapackages(manifest, warn: false)
+            return unless @package_defaults
+
+            @package_defaults[:weak_metapackages].each do |name|
+                if (meta = manifest.find_metapackage(name))
+                    meta.weak_dependencies = true
+                elsif warn
+                    Autoproj.warn "#{@package_defaults[:file]}: weak_metapackages: there is no "\
+                                  "metapackage #{name}, ignored"
+                end
+            end
+        end
+
         # For pybob2's oracle (python/tests/oracle/dump_autoproj.rb)
         def package_defaults_json(ws)
             switches = {}
@@ -511,6 +712,49 @@ module AutoprojYAML
         end
 
         # --- options.yml -----------------------------------------------------
+
+        # The values that the package sets set directly (options.yml
+        # defaults:): every package set's in order, the buildconf's last (a
+        # later one replaces an earlier one), before the first package set's
+        # options are resolved. A value answers an option of the same name
+        # declared anywhere: it is never asked (see ConfigurationValues).
+        def collect_package_values
+            main = ws.manifest.main_package_set
+            sets = ws.manifest.each_package_set.reject(&:main?)
+            key = sets.map(&:object_id)
+            return if @package_values_of == key
+
+            @package_values_of = key
+            (sets + [main]).each do |pkg_set|
+                file = options_file_of(pkg_set)
+                apply_package_values(pkg_set, File.dirname(file), file) if File.file?(file)
+            end
+        end
+
+        def options_file_of(pkg_set)
+            File.join(pkg_set.main? ? ws.config_dir : pkg_set.local_dir, "options.yml")
+        end
+
+        def apply_package_values(pkg_set, dir, file)
+            data = read_yaml(file, OPTIONS_KEYS)
+            values = data["defaults"] || {}
+            raise FormatError.new("defaults must be a mapping", file) unless values.kind_of?(Hash)
+
+            options = data["options"] || {}
+            ctx = Context.new(pkg_set, dir, file, nil, early: true)
+            values.each do |name, value|
+                name = name.to_s
+                if options.kind_of?(Hash) && options.key?(name)
+                    raise FormatError.new("defaults: #{name} is also declared as an option in this file", file)
+                end
+                if value.kind_of?(Array) || value.kind_of?(Hash)
+                    raise FormatError.new("defaults: #{name}: the value must be a string, a boolean, "\
+                                          "a number or null", file)
+                end
+                @package_values[name] = ctx.expand(value)
+                @exported_config << name unless @exported_config.include?(name)
+            end
+        end
 
         def declare_options(options, ctx)
             raise FormatError.new("options must be a mapping", ctx.file) unless options.kind_of?(Hash)
@@ -605,8 +849,16 @@ module AutoprojYAML
             Autoproj.git_server_configuration(name.upcase, spec.fetch("host"), **kw)
         end
 
-        def apply_global_environment(env, ctx)
-            env = check_keys(env, %w[set add_path inherit], ctx.file, "environment")
+        # init.yml's environment: section, or an init hook's (which has no
+        # isolate)
+        def apply_global_environment(env, ctx, init_yml: false)
+            keys = (init_yml ? %w[isolate] : []) + %w[set add_path inherit]
+            env = check_keys(env, keys, ctx.file, "environment")
+            isolate = env["isolate"]
+            unless isolate.nil? || [true, false].include?(isolate)
+                raise FormatError.new("environment: isolate must be true or false", ctx.file)
+            end
+            Autoproj.isolate_environment if isolate # before the section's other entries
             (env["set"] || {}).each { |k, v| Autoproj.env_set(k, *Array(ctx.expand(v))) }
             (env["add_path"] || {}).each { |k, v| Autoproj.env_add_path(k, *Array(ctx.expand(v))) }
             Array(env["inherit"]).each { |k| Autoproj.env_inherit(k) }
@@ -869,6 +1121,67 @@ module AutoprojYAML
             [run, *ctx.expand(Array(spec["args"])).map(&:to_s)]
         end
 
+        def check_hook_spec(spec, ctx)
+            return spec if spec.kind_of?(String) || (spec.kind_of?(Hash) && spec.key?("run"))
+
+            raise FormatError.new("hook #{spec.inspect}: missing key run", ctx.file)
+        end
+
+        # The post_update and post_build scripts as autoproj post_command
+        # hooks, registered once per process
+        def register_command_hooks
+            return if @command_hooks_registered
+            return unless defined?(Autoproj::CLI::Main) &&
+                          Autoproj::CLI::Main.respond_to?(:register_post_command_hook)
+
+            @command_hooks_registered = true
+            COMMAND_HOOKS.each do |hook, name|
+                Autoproj::CLI::Main.register_post_command_hook(name) do |hook_ws, args|
+                    AutoprojYAML.run_post_command_hooks(hook, hook_ws, args)
+                end
+            end
+        end
+
+        # The post_<hook> scripts of the package sets in order, the
+        # buildconf's last, each in its package set's directory. Besides
+        # hook_env, they get the sorted names of the selected source
+        # packages, and for post_update of the OS packages, one per line. A
+        # failing script raises FormatError (a ConfigError): the command
+        # fails, later scripts do not run.
+        def run_post_command_hooks(hook, hook_ws, args)
+            lists = {
+                "AUTOPROJ_SOURCE_PACKAGES" =>
+                    args[:source_packages].to_a.map(&:to_s).uniq.sort.join("\n"),
+                "AUTOPROJ_OSDEP_PACKAGES" =>
+                    (args[:osdep_packages].to_a.map(&:to_s).uniq.sort.join("\n") if args.key?(:osdep_packages))
+            }
+            main = hook_ws.manifest.main_package_set
+            sets = []
+            hook_ws.manifest.each_package_set { |pkg_set| sets << pkg_set unless pkg_set == main }
+            (sets + [main]).each do |pkg_set|
+                (@command_hooks[pkg_set.name] || []).each do |name, spec, ctx|
+                    run_command_hook(hook, spec, ctx, lists) if name == hook
+                end
+            end
+        end
+
+        def run_command_hook(hook, spec, ctx, lists)
+            cmd = hook_command(spec, ctx)
+            $stdout.flush
+            $stderr.flush
+            begin
+                pid = Process.spawn(hook_env(hook, ctx).merge(lists), [cmd.first, cmd.first],
+                                    *cmd[1..-1], chdir: ctx.dir)
+            rescue SystemCallError => e
+                raise FormatError.new("#{hook} hook #{cmd.first} failed: #{e.message.split(' - ').first}",
+                                      ctx.file)
+            end
+            Process.wait(pid)
+            return if $?.success?
+
+            raise FormatError.new("#{hook} hook #{cmd.first} failed (#{$?.exitstatus})", ctx.file)
+        end
+
         def hook_env(hook, ctx, pkg = nil)
             env = {
                 "AUTOPROJ_HOOK" => hook,
@@ -877,6 +1190,7 @@ module AutoprojYAML
                 "AUTOPROJ_SOURCE_DIR" => ctx.dir,
                 "AUTOPROJ_PACKAGE_SET" => ctx.pkg_set.name
             }
+            env["AUTOPROJ_START_DIR"] = START_DIR if START_DIR
             @exported_config.each do |name|
                 next unless ws.config.has_value_for?(name)
 
@@ -964,11 +1278,13 @@ module AutoprojYAML
     class Context
         attr_reader :pkg_set, :dir, :file, :pkg
 
-        def initialize(pkg_set, dir, file, pkg = nil)
+        # early: options.yml defaults:, expanded before any option is known
+        def initialize(pkg_set, dir, file, pkg = nil, early: false)
             @pkg_set = pkg_set
             @dir = dir
             @file = file
             @pkg = pkg
+            @early = early
         end
 
         def for_package(pkg)
@@ -1004,6 +1320,12 @@ module AutoprojYAML
             end
             constants = ws.manifest.constant_definitions.merge(pkg_set.constants_definitions)
             return constants[name] if constants.key?(name)
+            if @early
+                raise AutoprojYAML::FormatError.new(
+                    "unknown variable $#{name} in defaults: the values a package set sets are "\
+                    "expanded before the options are known (only $AUTOPROJ_ROOT, $AUTOPROJ_PREFIX, "\
+                    "$AUTOPROJ_CONFIG, $AUTOPROJ_SOURCE_DIR and constants)", file)
+            end
             return ws.config.get(name) if ws.config.has_value_for?(name) || ws.config.declared?(name)
 
             raise AutoprojYAML::FormatError.new("unknown variable $#{name}", file)
@@ -1014,6 +1336,43 @@ end
 # Hooks that apply the buildconf's settings.yml and package_defaults.yml at
 # the right moments.
 module AutoprojYAML
+    # options.yml defaults: a value a package set sets is used when
+    # config.yml (and the overrides) have none, also for a declared option,
+    # which is then not asked. It is not stored in the configuration, so
+    # config.yml never saves it (autoproj's config.get(name, default)).
+    module ConfigurationValues
+        def get(key, *default_value)
+            values = AutoprojYAML.package_values
+            if !overrides.has_key?(key) && !config.has_key?(key) && values.has_key?(key)
+                return values[key].dup
+            end
+
+            super
+        end
+
+        def has_value_for?(name)
+            super || AutoprojYAML.package_values.has_key?(name)
+        end
+    end
+
+    # Prepended to Autobuild::CMake's singleton class once a settings.yml
+    # cmake: value follows an option: autobuild reads the class setting when
+    # a CMake package is defined (delete_obsolete_files_in_prefix, copied
+    # into the package) or built (show_make_messages), and then gets the
+    # option's value. Setting the class value (Ruby code, or a later
+    # true/false) replaces it, as any later assignment does in autobuild.
+    module CMakeConfigSettings
+        AutoprojYAML::CMAKE_SETTINGS.each do |key|
+            define_method("#{key}?") do
+                AutoprojYAML.cmake_config_setting?(key) ? AutoprojYAML.resolve_cmake_config(key) : super()
+            end
+            define_method("#{key}=") do |value|
+                AutoprojYAML.forget_cmake_config_setting(key)
+                super(value)
+            end
+        end
+    end
+
     # Prepended to the packages of a shared repository: records the
     # repository when an import checked it out or updated it
     module SharedImportTracker
@@ -1057,12 +1416,24 @@ module AutoprojYAML
             result
         end
     end
+
+    # package_defaults.yml weak_metapackages, a first time: once every
+    # package set's packages are loaded, before the layout is resolved
+    module WeakMetapackagesHook
+        def load_package_set_information(**options)
+            result = super
+            AutoprojYAML.apply_weak_metapackages(ws.manifest, warn: true)
+            result
+        end
+    end
 end
 
 [
+    [Autoproj::Configuration, :get, AutoprojYAML::ConfigurationValues],
     [Autoproj::Ops::Configuration, :mark_unavailable_osdeps_as_excluded, AutoprojYAML::OsdepOverridesHook],
     [Autoproj::Workspace, :finalize_package_setup, AutoprojYAML::BuildTypeHook],
-    [Autoproj::Workspace, :finalize_package_setup, AutoprojYAML::PackageDefaultsHook]
+    [Autoproj::Workspace, :finalize_package_setup, AutoprojYAML::PackageDefaultsHook],
+    [Autoproj::Ops::Configuration, :load_package_set_information, AutoprojYAML::WeakMetapackagesHook]
 ].each do |klass, method_name, hook|
     unless klass.method_defined?(method_name) || klass.private_method_defined?(method_name)
         raise "compat/autoproj_yaml.rb: this autoproj version has no #{klass}##{method_name}, "\

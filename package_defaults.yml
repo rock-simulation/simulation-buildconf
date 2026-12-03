@@ -14,3 +14,9 @@ switches:
         default: false
       - name: "*vizkit*"
         default: false
+
+# rock.simulation, the rock-simulation package set's metapackage, is weak:
+# when the layout selects it, its excluded packages are skipped (with a
+# warning) instead of making the layout an error. (Was overrides.rb's
+# metapackage('rock.simulation').weak_dependencies = true.)
+weak_metapackages: [rock.simulation]
