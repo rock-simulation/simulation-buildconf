@@ -14,7 +14,9 @@
 # options.yml and init.yml.
 #
 # It also applies the buildconf's autoproj/settings.yml (see
-# apply_osdep_overrides and apply_build_types).
+# apply_osdep_overrides and apply_build_types) and the switches of its
+# autoproj/package_defaults.yml (see load_package_defaults and
+# apply_package_defaults).
 #
 # The Python tool reads the YAML files directly and ignores these Ruby files.
 #
@@ -73,6 +75,25 @@ module AutoprojYAML
     INIT_HOOKS = %w[init].freeze
     SETTINGS_FILE = "settings.yml"
     SETTINGS_KEYS = %w[osdep_overrides build_type].freeze
+    PACKAGE_DEFAULTS_FILE = "package_defaults.yml"
+    PACKAGE_DEFAULTS_KEYS = %w[format switches].freeze
+    SWITCH_KEYS = %w[doc default read_from_env packages].freeze
+    RULE_FILTERS = %w[type name package_set].freeze
+    RULE_KEYS = (RULE_FILTERS + %w[default]).freeze
+    # The type a package_defaults.yml rule matches, by the package's exact
+    # autobuild class (Autobuild::CMake is cmake, or catkin when it uses
+    # package.xml). Other classes: their name in snake case.
+    CLASS_TYPES = {
+        "Autobuild::Orogen" => "orogen",
+        "Autobuild::Autotools" => "autotools",
+        "Autobuild::Ruby" => "ruby",
+        "Autobuild::Python" => "python",
+        "Autobuild::ImporterPackage" => "import",
+        "Autobuild::GenomModule" => "genom",
+        "Autobuild::InstalledPkgConfig" => "pkgconfig",
+        "Autobuild::DummyPackage" => "dummy"
+    }.freeze
+    RULE_TYPES = (PACKAGE_TYPES.keys + %w[genom pkgconfig dummy]).freeze
 
     # Names of the options (options.yml) and computed values (init.yml, init
     # hooks). They are passed to hooks as AUTOPROJ_CONFIG_<NAME>.
@@ -81,9 +102,22 @@ module AutoprojYAML
     @disabled_packages = []
     # [package set, dir] of the shared repositories already checked
     @checked_shared_repositories = []
+    # import dirs of shared repositories checked out or updated in this run
+    @shared_imported = []
+    # whether the buildconf's package_defaults.yml was looked for
+    @package_defaults_read = false
+    # the buildconf's package_defaults.yml: { file:, switches: [...] }
+    @package_defaults = nil
+    # option name => the options.yml that declares it, switch name =>
+    # package_defaults.yml (switches and options share one namespace)
+    @option_files = {}
+    @switch_files = {}
+    # package name => [default, switch, rule number], for the switches
+    # that are on (set by apply_package_defaults)
+    @package_defaults_result = {}
 
     class << self
-        attr_reader :exported_config
+        attr_reader :exported_config, :package_defaults, :package_defaults_result
 
         # --- entry points --------------------------------------------------
 
@@ -91,11 +125,18 @@ module AutoprojYAML
         # options.yml, then init.yml.
         def load_init(dir)
             pkg_set = Autoproj.current_package_set
+            # a buildconf whose init.rb is not the compat entry point: its
+            # switches are declared before the first package set's options
+            unless pkg_set.main? || @package_defaults_read
+                load_package_defaults(ws.manifest.main_package_set, ws.config_dir)
+            end
             options_file = File.join(dir, "options.yml")
             if File.file?(options_file)
                 data = read_yaml(options_file, OPTIONS_KEYS)
                 declare_options(data["options"] || {}, Context.new(pkg_set, dir, options_file))
             end
+            # the buildconf's switches: after its options, before its init.yml
+            load_package_defaults(pkg_set, dir) if pkg_set.main?
 
             file = File.join(dir, "init.yml")
             return unless File.file?(file)
@@ -239,6 +280,236 @@ module AutoprojYAML
             end
         end
 
+        # --- package_defaults.yml (buildconf) ---------------------------------
+
+        # package_defaults.yml: switches (boolean options) whose rules set
+        # packages' default:
+        #
+        #   switches:
+        #     PURE_MARS:
+        #       doc: Do you want to make a pure-mars build without rock-stuff?
+        #       default: false
+        #       read_from_env: true
+        #       packages:
+        #         - type: orogen
+        #           default: false
+        #         - name: "*vizkit*"
+        #           default: false
+        #
+        # Called from the buildconf's load_init, after its options.yml and
+        # before its init.yml (autoproj loads that init.rb three times:
+        # declaring again is harmless), or, if the buildconf's init.rb is not
+        # the compat entry point, before the first package set's options.yml.
+        def load_package_defaults(pkg_set, dir)
+            @package_defaults_read = true
+            file = File.join(dir, PACKAGE_DEFAULTS_FILE)
+            return unless File.file?(file)
+
+            data = read_yaml(file, PACKAGE_DEFAULTS_KEYS)
+            switches = data["switches"] || {}
+            raise FormatError.new("switches must be a mapping", file) unless switches.kind_of?(Hash)
+
+            ctx = Context.new(pkg_set, dir, file)
+            parsed = switches.map do |name, spec|
+                name = name.to_s
+                where = "switch #{name}"
+                spec = check_keys(spec, SWITCH_KEYS, file, where)
+                if (option_file = @option_files[name])
+                    raise FormatError.new("#{where}: #{option_file} already declares an option #{name} "\
+                                          "(switches and options share one namespace)", file)
+                end
+                if spec.key?("default") && ![true, false].include?(spec["default"])
+                    raise FormatError.new("#{where}: default must be true or false", file)
+                end
+                rules = parse_switch_rules(spec["packages"], where, file)
+                opt = { "type" => "boolean" }.merge(spec.slice("doc", "default", "read_from_env"))
+                @switch_files[name] = file
+                declare_option(name, opt, ctx)
+                { name: name, rules: rules }
+            end
+            @package_defaults = { file: file, switches: parsed }
+        end
+
+        def parse_switch_rules(rules, where, file)
+            raise FormatError.new("#{where}: packages is missing (a list of rules)", file) if rules.nil?
+            raise FormatError.new("#{where}: packages must be a list of rules", file) unless rules.kind_of?(Array)
+
+            rules.each_with_index.map do |rule, i|
+                rule_where = "#{where}, rule #{i + 1}"
+                rule = check_keys(rule, RULE_KEYS, file, rule_where)
+                filters = {}
+                RULE_FILTERS.each do |key|
+                    next unless rule.key?(key)
+
+                    values = rule[key]
+                    values = [values] if values.kind_of?(String)
+                    if !values.kind_of?(Array) || values.empty? ||
+                       !values.all? { |v| v.kind_of?(String) && !v.empty? }
+                        raise FormatError.new("#{rule_where}: #{key} must be a string or a non-empty list "\
+                                              "of strings", file)
+                    end
+                    if key == "type" && !(unknown = values - RULE_TYPES).empty?
+                        raise FormatError.new("#{rule_where}: unknown package type(s) #{unknown.join(', ')} "\
+                                              "(known: #{RULE_TYPES.join(', ')})", file)
+                    end
+                    values = values.map { |v| [v, glob_regexp(v)] } if key == "name"
+                    filters[key] = values
+                end
+                if filters.empty?
+                    raise FormatError.new("#{rule_where}: needs at least one of type, name, package_set", file)
+                end
+                raise FormatError.new("#{rule_where}: default is missing (true or false)", file) unless rule.key?("default")
+                unless [true, false].include?(rule["default"])
+                    raise FormatError.new("#{rule_where}: default must be true or false", file)
+                end
+
+                { index: i + 1, filters: filters, default: rule["default"] }
+            end
+        end
+
+        # A name glob: * any characters (also /), ? one character, [abc]
+        # [a-z] [!abc] a character class, everything else literal. Same
+        # translation as pybob2's _glob_regexp.
+        def glob_regexp(pattern)
+            out = +""
+            i = 0
+            n = pattern.size
+            while i < n
+                c = pattern[i]
+                i += 1
+                case c
+                when "*" then out << ".*"
+                when "?" then out << "."
+                when "["
+                    j = pattern.index("]", i < n && pattern[i] == "!" ? i + 1 : i)
+                    if j.nil? || j == i
+                        out << Regexp.escape(c)
+                        next
+                    end
+                    body = pattern[i...j]
+                    negate = body.start_with?("!")
+                    body = body[1..] if negate
+                    if body.empty?
+                        out << Regexp.escape("[#{pattern[i...j]}]")
+                        i = j + 1
+                        next
+                    end
+                    parts = +""
+                    k = 0
+                    while k < body.size
+                        if k + 2 < body.size && body[k + 1] == "-"
+                            parts << "#{Regexp.escape(body[k])}-#{Regexp.escape(body[k + 2])}"
+                            k += 3
+                        else
+                            parts << Regexp.escape(body[k])
+                            k += 1
+                        end
+                    end
+                    out << "[#{'^' if negate}#{parts}]"
+                    i = j + 1
+                else
+                    out << Regexp.escape(c)
+                end
+            end
+            Regexp.new("\\A#{out}\\z", Regexp::MULTILINE)
+        end
+
+        # The type name of a package for package_defaults.yml rules
+        def package_type(pkg)
+            klass = pkg.class.name.to_s
+            return pkg.use_package_xml? ? "catkin" : "cmake" if klass == "Autobuild::CMake"
+
+            CLASS_TYPES.fetch(klass) do
+                klass.split("::").last.to_s.gsub(/([a-z\d])([A-Z])/, '\1_\2').downcase
+            end
+        end
+
+        def rule_matches?(rule, pkg_def)
+            filters = rule[:filters]
+            return false if filters["type"] && !filters["type"].include?(package_type(pkg_def.autobuild))
+            return false if filters["name"] && filters["name"].none? { |_, rx| rx.match?(pkg_def.name) }
+            return false if filters["package_set"] && !filters["package_set"].include?(pkg_def.package_set.name)
+
+            true
+        end
+
+        # The switches that are on, in file order
+        def active_switches(ws)
+            return [] unless @package_defaults
+
+            @package_defaults[:switches].find_all { |s| ws.config.get(s[:name]) == true }
+        end
+
+        # Applies the rules of the switches that are on. Called once every
+        # package is defined (after the setup blocks and overrides.rb, see
+        # PackageDefaultsHook), before autoproj resolves the selection. Per
+        # package, the last matching rule wins: default false removes it
+        # from every metapackage except the <set>.all ones, default true
+        # adds it back to its package set's metapackage. Exclusions and
+        # ignores the manifest made through a metapackage are kept.
+        def apply_package_defaults(ws)
+            manifest = ws.manifest
+            manifest.each_package_set do |pkg_set|
+                next if pkg_set.main? || !pkg_set.local_dir
+
+                file = File.join(pkg_set.local_dir, PACKAGE_DEFAULTS_FILE)
+                next unless File.file?(file)
+
+                raise FormatError.new("package_defaults.yml is only read from the buildconf "\
+                                      "(autoproj/), not from the package set #{pkg_set.name}", file)
+            end
+            main_file = File.join(ws.config_dir, PACKAGE_DEFAULTS_FILE)
+            if File.file?(main_file) && !@package_defaults
+                raise FormatError.new("its switches were not declared: neither the buildconf's init.rb "\
+                                      "nor a package set's calls AutoprojYAML.load_init "\
+                                      "(compat/autoproj_yaml.rb)", main_file)
+            end
+
+            @package_defaults_result = {}
+            active = active_switches(ws)
+            return if active.empty?
+
+            decisions = {}
+            manifest.each_package_definition do |pkg_def|
+                active.each do |switch|
+                    switch[:rules].each do |rule|
+                        decisions[pkg_def.name] = [rule[:default], switch[:name], rule[:index]] if rule_matches?(rule, pkg_def)
+                    end
+                end
+            end
+            all_metapackages = manifest.each_package_set.map { |s| "#{s.name}.all" }
+            decisions.each do |name, (value, _switch, _index)|
+                pkg_def = manifest.find_package_definition(name)
+                if value
+                    manifest.metapackage(pkg_def.package_set.name, pkg_def.autobuild)
+                    next
+                end
+                excluded = manifest.excluded?(name)
+                reason = manifest.exclusion_reason(name) if excluded
+                ignored = manifest.ignored?(name)
+                manifest.each_metapackage do |meta|
+                    meta.remove(name) unless all_metapackages.include?(meta.name)
+                end
+                manifest.invalidate_ignored_package_names
+                manifest.exclude_package(name, reason) if excluded && !manifest.excluded?(name)
+                manifest.ignore_package(name) if ignored && !manifest.ignored?(name)
+            end
+            manifest.invalidate_ignored_package_names
+            @package_defaults_result = decisions
+        end
+
+        # For pybob2's oracle (python/tests/oracle/dump_autoproj.rb)
+        def package_defaults_json(ws)
+            switches = {}
+            (@package_defaults ? @package_defaults[:switches] : []).each do |s|
+                switches[s[:name]] = ws.config.get(s[:name]) == true
+            end
+            {
+                "switches" => switches,
+                "packages" => @package_defaults_result.sort.to_h { |name, decision| [name, decision.first] }
+            }
+        end
+
         # --- options.yml -----------------------------------------------------
 
         def declare_options(options, ctx)
@@ -246,22 +517,35 @@ module AutoprojYAML
 
             options.each do |name, opt|
                 opt = check_keys(opt, OPTION_KEYS, ctx.file, "option #{name}")
-                kw = { doc: Array(opt["doc"] || name) }
-                kw[:default] = opt["default"].to_s if opt.key?("default")
-                kw[:possible_values] = opt["values"].map(&:to_s) if opt["values"]
-                ws.config.declare(name, opt["type"] || "string", **kw)
-                override_from_env(name, opt["read_from_env"], ctx) if opt.key?("read_from_env")
-                # Resolve every option when the package set loads (asks the
-                # user, or takes the default in non-interactive mode), so that
-                # conditions, expansions and hooks all see the same value. The
-                # value keeps its type (a boolean option stays a boolean).
-                value = ws.config.get(name)
-                # autoproj does not store a default taken in non-interactive
-                # mode. Keep it for this run (not saved to config.yml, as in
-                # autoproj) so that hooks get it and nothing resolves it again.
-                ws.config.override(name, value) unless ws.config.has_value_for?(name)
-                @exported_config << name unless @exported_config.include?(name)
+                if File.basename(ctx.file) == "options.yml"
+                    if (switch_file = @switch_files[name])
+                        raise FormatError.new("option #{name}: #{switch_file} already declares a switch "\
+                                              "#{name} (switches and options share one namespace)", ctx.file)
+                    end
+                    @option_files[name] ||= ctx.file
+                end
+                declare_option(name, opt, ctx)
             end
+        end
+
+        # Declares one option and resolves it: asked, or the default in
+        # non-interactive mode, or the environment with read_from_env
+        def declare_option(name, opt, ctx)
+            kw = { doc: Array(opt["doc"] || name) }
+            kw[:default] = opt["default"].to_s if opt.key?("default")
+            kw[:possible_values] = opt["values"].map(&:to_s) if opt["values"]
+            ws.config.declare(name, opt["type"] || "string", **kw)
+            override_from_env(name, opt["read_from_env"], ctx) if opt.key?("read_from_env")
+            # Resolve every option when the package set loads (asks the
+            # user, or takes the default in non-interactive mode), so that
+            # conditions, expansions and hooks all see the same value. The
+            # value keeps its type (a boolean option stays a boolean).
+            value = ws.config.get(name)
+            # autoproj does not store a default taken in non-interactive
+            # mode. Keep it for this run (not saved to config.yml, as in
+            # autoproj) so that hooks get it and nothing resolves it again.
+            ws.config.override(name, value) unless ws.config.has_value_for?(name)
+            @exported_config << name unless @exported_config.include?(name)
         end
 
         # read_from_env: true takes the option's value from the environment
@@ -442,9 +726,17 @@ module AutoprojYAML
             # autoproj runs post_import blocks for every checked-out package
             # each time it loads the workspace (show, envsh, build). The hook
             # runs only after a checkout or an update run, which is what
-            # autobuild's updated? records.
+            # autobuild's updated? records. For a package of a shared
+            # repository whose import ran in this run, also when another
+            # package's import checked out or updated that repository (with
+            # --checkout-only, autoproj leaves the other packages alone once
+            # the checkout exists).
             when "post_import"
-                pkg.post_import { run_package_hook(pkg, phase, hook, ctx) if pkg.updated? }
+                pkg.post_import do
+                    if pkg.updated? || (pkg.import_invoked? && @shared_imported.include?(pkg.importdir))
+                        run_package_hook(pkg, phase, hook, ctx)
+                    end
+                end
             when "post_install" then pkg.post_install { run_package_hook(pkg, phase, hook, ctx) }
             end
         end
@@ -516,6 +808,12 @@ module AutoprojYAML
 
             pkg.importdir = pkg.srcdir.delete_suffix("/#{subdir}")
             pkg.importer.interactive = true
+            pkg.singleton_class.prepend(SharedImportTracker) unless pkg.singleton_class.include?(SharedImportTracker)
+        end
+
+        # Records that a shared repository was checked out or updated
+        def shared_imported(importdir)
+            @shared_imported << importdir unless @shared_imported.include?(importdir)
         end
 
         # Returns [dir, VCSDefinition] for the last shared-repository entry of
@@ -713,8 +1011,19 @@ module AutoprojYAML
     end
 end
 
-# Hooks that apply the buildconf's settings.yml at the right moments.
+# Hooks that apply the buildconf's settings.yml and package_defaults.yml at
+# the right moments.
 module AutoprojYAML
+    # Prepended to the packages of a shared repository: records the
+    # repository when an import checked it out or updated it
+    module SharedImportTracker
+        def import(*args, **options)
+            result = super
+            AutoprojYAML.shared_imported(importdir) if updated?
+            result
+        end
+    end
+
     # osdep_overrides: right after all package sets' packages and importers
     # are loaded, and before autoproj excludes the OS dependencies that are
     # not available on this system. A forced source package therefore also
@@ -735,15 +1044,29 @@ module AutoprojYAML
             result
         end
     end
+
+    # package_defaults.yml: also after all package setup blocks and
+    # overrides.rb files, so that the rules see every package. Every
+    # command resolves its selection after this (InspectionTool#finalize_setup
+    # for show/envsh/..., CLI::Update#finish_loading_configuration for
+    # update and build)
+    module PackageDefaultsHook
+        def finalize_package_setup
+            result = super
+            AutoprojYAML.apply_package_defaults(self)
+            result
+        end
+    end
 end
 
-{
-    Autoproj::Ops::Configuration => [:mark_unavailable_osdeps_as_excluded, AutoprojYAML::OsdepOverridesHook],
-    Autoproj::Workspace => [:finalize_package_setup, AutoprojYAML::BuildTypeHook]
-}.each do |klass, (method_name, hook)|
+[
+    [Autoproj::Ops::Configuration, :mark_unavailable_osdeps_as_excluded, AutoprojYAML::OsdepOverridesHook],
+    [Autoproj::Workspace, :finalize_package_setup, AutoprojYAML::BuildTypeHook],
+    [Autoproj::Workspace, :finalize_package_setup, AutoprojYAML::PackageDefaultsHook]
+].each do |klass, method_name, hook|
     unless klass.method_defined?(method_name) || klass.private_method_defined?(method_name)
         raise "compat/autoproj_yaml.rb: this autoproj version has no #{klass}##{method_name}, "\
-              "cannot apply autoproj/settings.yml"
+              "cannot apply autoproj/settings.yml and autoproj/package_defaults.yml"
     end
     klass.prepend(hook)
 end

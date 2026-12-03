@@ -1,0 +1,16 @@
+format: 1
+
+switches:
+  # PURE_MARS=yes in the environment overrides the saved answer for that run.
+  # Leaves the oroGen components and every package with "vizkit" in its name
+  # out of the default build. They are still built when a selected package
+  # needs them (e.g. gui/vizkit3d, an optional dependency of base/types).
+  PURE_MARS:
+    doc: Do you want to make a pure-mars build without rock-stuff?
+    default: false
+    read_from_env: true
+    packages:
+      - type: orogen
+        default: false
+      - name: "*vizkit*"
+        default: false

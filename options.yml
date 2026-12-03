@@ -1,9 +1,0 @@
-format: 1
-
-options:
-  # PURE_MARS=yes in the environment overrides the saved answer for that run
-  PURE_MARS:
-    type: boolean
-    default: false
-    doc: Do you want to make a pure-mars build without rock-stuff?
-    read_from_env: true
