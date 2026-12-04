@@ -63,14 +63,18 @@ module AutoprojYAML
     OPTIONS_KEYS = %w[format options defaults].freeze
     OPTION_KEYS = %w[type default values doc read_from_env].freeze
     INIT_KEYS = %w[format computed git_servers environment ignore hooks
-                   displayed_error_line_count].freeze
+                   displayed_error_line_count orogen].freeze
     PACKAGES_KEYS = %w[format packages metapackages].freeze
     # a metapackage entry in its mapping form (the list form gives packages only)
     METAPACKAGE_KEYS = %w[packages weak].freeze
     PACKAGE_KEYS = %w[
         name type when move_to depends_on optional_depends_on provides
         default replaces_osdeps environment cmake autotools ruby tests doc hooks
+        parallel_build_level orogen
     ].freeze
+    # init.yml orogen: (Autobuild::Orogen's class settings) and a package's
+    # orogen: (its own)
+    OROGEN_KEYS = %w[corba extended_states options].freeze
 
     # A source.yml version_control entry "<dir>/.*" (autoproj turns it into
     # the regexp ^<dir>/.*) whose definition does not use $PACKAGE or
@@ -90,7 +94,8 @@ module AutoprojYAML
     end
     SETTINGS_FILE = "settings.yml"
     SETTINGS_KEYS = %w[osdep_overrides build_type cmake].freeze
-    CMAKE_SETTINGS = %w[show_make_messages delete_obsolete_files_in_prefix].freeze
+    CMAKE_SETTINGS = %w[show_make_messages delete_obsolete_files_in_prefix
+                        always_use_doc_target].freeze
     # autoproj's Configuration predicates (Autoproj.config.<name>?, i.e.
     # config.get(name, default)) and their built-in defaults: the value a
     # settings.yml cmake: {config: <name>} reads when nothing sets one
@@ -155,6 +160,21 @@ module AutoprojYAML
     # and post_build hooks, and whether they are registered with autoproj
     @command_hooks ||= {}
     @command_hooks_registered ||= false
+    # package sets whose init.yml orogen: options were added (once each:
+    # the buildconf's init.rb is loaded more than once)
+    @orogen_options_from ||= {}
+    # Unknown keys (user, 2026-12-03: "should not stop the execution ... but
+    # ignored and reported after the execution finished"): check_keys and
+    # read_yaml drop them, with what is under them, and record them here
+    # ([file, where, key] => message, once each); listed once autoproj has
+    # finished, also when it failed or was interrupted. Same text as pybob2's
+    # yamlutil.ignore_key.
+    @ignored_keys ||= {}
+    unless @ignored_keys_reported
+        @ignored_keys_reported = true
+        pid = Process.pid
+        at_exit { AutoprojYAML.report_ignored_keys if Process.pid == pid }
+    end
 
     class << self
         attr_reader :exported_config, :package_defaults, :package_defaults_result, :package_values
@@ -204,6 +224,7 @@ module AutoprojYAML
             (data["git_servers"] || {}).each { |name, spec| git_server(name, spec, ctx) }
             apply_global_environment(data["environment"] || {}, ctx, init_yml: true)
             Array(data["ignore"]).each { |rx| Autobuild.ignore(Regexp.new(rx)) }
+            apply_orogen_class(data["orogen"], ctx) unless data["orogen"].nil?
 
             hooks = check_keys(data["hooks"] || {}, INIT_HOOKS, file, "hooks")
             run_init_hook(hooks["init"], ctx) if hooks["init"]
@@ -235,9 +256,10 @@ module AutoprojYAML
             data = read_yaml(file, PACKAGES_KEYS)
             ctx = Context.new(pkg_set, dir, file)
 
-            defined = Array(data["packages"]).find_all do |spec|
-                check_keys(spec, PACKAGE_KEYS, file, "package #{spec['name'] if spec.kind_of?(Hash)}")
-                define_package(spec, ctx)
+            defined = []
+            Array(data["packages"]).each do |spec|
+                spec = check_keys(spec, PACKAGE_KEYS, file, "package #{spec['name'] if spec.kind_of?(Hash)}")
+                defined << spec if define_package(spec, ctx)
             end
             apply_move_to(defined, ctx)
             # Packages switched off by a condition are dropped from
@@ -250,7 +272,7 @@ module AutoprojYAML
                 weak = nil
                 if pkgs.kind_of?(Hash)
                     # mapping form: { packages: [...], weak: true|false }
-                    check_keys(pkgs, METAPACKAGE_KEYS, file, where)
+                    pkgs = check_keys(pkgs, METAPACKAGE_KEYS, file, where)
                     if pkgs.key?("weak")
                         weak = pkgs["weak"]
                         raise FormatError.new("#{where}: weak must be true or false", file) unless [true, false].include?(weak)
@@ -356,6 +378,11 @@ module AutoprojYAML
         # config.get(name) raises)
         def resolve_cmake_config(key)
             name, file = @cmake_config_settings.fetch(key)
+            boolean_option(name, "cmake: #{key}", file)
+        end
+
+        # The value of a {config: <option>} setting (cmake:, orogen:)
+        def boolean_option(name, where, file)
             config = ws.config
             value =
                 if config.has_value_for?(name) || config.declared?(name)
@@ -363,14 +390,56 @@ module AutoprojYAML
                 elsif CONFIG_PREDICATE_DEFAULTS.key?(name)
                     CONFIG_PREDICATE_DEFAULTS[name]
                 else
-                    raise FormatError.new("cmake: #{key}: {config: #{name}}: #{name} is not "\
+                    raise FormatError.new("#{where}: {config: #{name}}: #{name} is not "\
                                           "a declared option and has no value", file)
                 end
             unless [true, false].include?(value)
-                raise FormatError.new("cmake: #{key}: {config: #{name}} needs a boolean option, "\
+                raise FormatError.new("#{where}: {config: #{name}} needs a boolean option, "\
                                       "#{name} is #{value.inspect}", file)
             end
             value
+        end
+
+        # init.yml orogen: Autobuild::Orogen's class settings. corba and
+        # extended_states are set (true, false, null, or {config: <boolean
+        # option>} read now); options are added once per package set
+        def apply_orogen_class(section, ctx)
+            orogen = check_keys(section, OROGEN_KEYS, ctx.file, "orogen")
+            %w[corba extended_states].each do |key|
+                next unless orogen.key?(key)
+
+                Autobuild::Orogen.send("#{key}=", orogen_flag(orogen[key], ctx.file, "orogen: #{key}"))
+            end
+            options = orogen_options(orogen["options"], ctx, "orogen: options")
+            return if options.empty? || @orogen_options_from[ctx.pkg_set.name]
+
+            @orogen_options_from[ctx.pkg_set.name] = true
+            Autobuild::Orogen.orogen_options.concat(options)
+        end
+
+        def orogen_flag(value, file, where)
+            return value if [true, false, nil].include?(value)
+
+            if value.kind_of?(Hash)
+                name = check_keys(value, %w[config], file, where)["config"]
+                unless name.kind_of?(String) && !name.empty?
+                    raise FormatError.new("#{where}: config: expected the name of a boolean option", file)
+                end
+
+                return boolean_option(name, where, file)
+            end
+            raise FormatError.new("#{where} must be true, false, null or {config: <option>}", file)
+        end
+
+        def orogen_options(value, ctx, where)
+            return [] if value.nil?
+
+            options = Array(value)
+            unless options.all? { |o| o.kind_of?(String) }
+                raise FormatError.new("#{where} must be a list of strings", ctx.file)
+            end
+
+            ctx.expand(options)
         end
 
         def cmake_config_setting?(key)
@@ -440,7 +509,7 @@ module AutoprojYAML
             file, data = read_settings(ws)
             return unless (build_type = data["build_type"])
 
-            check_keys(build_type, %w[global packages], file, "build_type")
+            build_type = check_keys(build_type, %w[global packages], file, "build_type")
             if (global = build_type["global"])
                 raise FormatError.new("build_type: global must be a string", file) unless global.kind_of?(String)
 
@@ -801,11 +870,10 @@ module AutoprojYAML
             # user, or takes the default in non-interactive mode), so that
             # conditions, expansions and hooks all see the same value. The
             # value keeps its type (a boolean option stays a boolean).
-            value = ws.config.get(name)
-            # autoproj does not store a default taken in non-interactive
-            # mode. Keep it for this run (not saved to config.yml, as in
-            # autoproj) so that hooks get it and nothing resolves it again.
-            ws.config.override(name, value) unless ws.config.has_value_for?(name)
+            # Configuration#configure does not store a default taken in
+            # non-interactive mode (is_default): the option keeps no value,
+            # and each later get takes the default again.
+            ws.config.get(name)
             @exported_config << name unless @exported_config.include?(name)
         end
 
@@ -960,32 +1028,52 @@ module AutoprojYAML
         # Applies the settings of a package definition. Runs in the package's
         # setup block, once its paths are known.
         def apply_package_settings(pkg, spec, ctx)
-            Array(spec["depends_on"]).each { |d| pkg.depends_on(d) }
-            Array(spec["optional_depends_on"]).each { |d| pkg.optional_dependency(d) }
+            # expanded: per-OS choices come from init.yml computed values
+            Array(spec["depends_on"]).each { |d| pkg.depends_on(ctx.expand(d)) }
+            Array(spec["optional_depends_on"]).each { |d| pkg.optional_dependency(ctx.expand(d)) }
             Array(spec["provides"]).each { |p| pkg.provides(p) }
 
-            env = check_keys(spec["environment"] || {}, %w[set add_path], ctx.file, "environment")
+            where = "package #{pkg.name}"
+            unless (level = spec["parallel_build_level"]).nil?
+                unless level.kind_of?(Integer) && level > 0
+                    raise FormatError.new("#{where}: parallel_build_level must be a positive "\
+                                          "integer, got #{level.inspect}", ctx.file)
+                end
+
+                pkg.parallel_build_level = level
+            end
+            env = check_keys(spec["environment"] || {}, %w[set add_path], ctx.file, "#{where}: environment")
             (env["set"] || {}).each { |k, v| pkg.env_set(k, *Array(ctx.expand(v))) }
             (env["add_path"] || {}).each { |k, v| pkg.env_add_path(k, *Array(ctx.expand(v))) }
 
             if (cmake = type_section(pkg, spec, "cmake", Autobuild::CMake, ctx))
-                check_keys(cmake, %w[defines], ctx.file, "cmake")
+                cmake = check_keys(cmake, %w[defines], ctx.file, "#{where}: cmake")
                 (cmake["defines"] || {}).each { |k, v| pkg.define(k, ctx.expand(v)) }
             end
             if (autotools = type_section(pkg, spec, "autotools", Autobuild::Autotools, ctx))
-                check_keys(autotools, %w[configure_flags autogen], ctx.file, "autotools")
+                autotools = check_keys(autotools, %w[configure_flags autogen], ctx.file, "#{where}: autotools")
                 pkg.configureflags.concat(ctx.expand(Array(autotools["configure_flags"])))
                 pkg.using[:autogen] = autotools["autogen"] if autotools["autogen"]
             end
             if (ruby = type_section(pkg, spec, "ruby", Autobuild::Ruby, ctx))
-                check_keys(ruby, %w[setup_task], ctx.file, "ruby")
+                ruby = check_keys(ruby, %w[setup_task], ctx.file, "#{where}: ruby")
                 pkg.rake_setup_task = ruby["setup_task"] if ruby.key?("setup_task")
+            end
+            if (orogen = type_section(pkg, spec, "orogen", Autobuild::Orogen, ctx))
+                orogen = check_keys(orogen, OROGEN_KEYS, ctx.file, "#{where}: orogen")
+                %w[corba extended_states].each do |key|
+                    next unless orogen.key?(key)
+
+                    pkg.send("#{key}=", orogen_flag(orogen[key], ctx.file, "#{where}: orogen: #{key}"))
+                end
+                pkg.orogen_options.concat(orogen_options(orogen["options"], ctx,
+                                                         "#{where}: orogen: options"))
             end
 
             apply_utility(pkg, pkg.test_utility, spec["tests"], "test", ctx) if spec.key?("tests")
             apply_utility(pkg, pkg.doc_utility, spec["doc"], "doc", ctx) if spec.key?("doc")
 
-            hooks = check_keys(spec["hooks"] || {}, PACKAGE_HOOKS, ctx.file, "hooks")
+            hooks = check_keys(spec["hooks"] || {}, PACKAGE_HOOKS, ctx.file, "#{where}: hooks")
             hooks.each { |phase, hook| register_package_hook(pkg, phase, hook, ctx) }
         end
 
@@ -1027,7 +1115,8 @@ module AutoprojYAML
                 utility.available = false
                 return
             end
-            spec = check_keys(spec, %w[run args output_dir], ctx.file, phase)
+            key = phase == "test" ? "tests" : phase
+            spec = check_keys(spec, %w[run args output_dir], ctx.file, "package #{pkg.name}: #{key}")
             if spec["output_dir"]
                 # relative paths are relative to the source directory
                 utility.source_dir = File.expand_path(ctx.expand(spec["output_dir"]), pkg.srcdir)
@@ -1209,7 +1298,8 @@ module AutoprojYAML
             }
             env["AUTOPROJ_START_DIR"] = START_DIR if START_DIR
             @exported_config.each do |name|
-                next unless ws.config.has_value_for?(name)
+                # a declared option without a value: its default (non-interactive)
+                next unless ws.config.has_value_for?(name) || ws.config.declared?(name)
 
                 env["AUTOPROJ_CONFIG_#{name.upcase.gsub(/\W/, '_')}"] = ws.config.get(name).to_s
             end
@@ -1258,35 +1348,52 @@ module AutoprojYAML
             Array(value).map(&:to_s)
         end
 
+        # A newer format: is an error; unknown keys are ignored (check_keys).
         # moved: keys that this file had in an earlier draft => where they
-        # went, for a clearer error than "unknown key"
+        # went, which the record names
         def read_yaml(file, allowed, moved = {})
             data = YAML.safe_load(File.read(file), filename: file) || {}
-            if data.kind_of?(Hash)
-                moved.each do |key, target|
-                    raise FormatError.new("#{key}: moved to #{target}", file) if data.key?(key)
-                end
-            end
-            check_keys(data, allowed, file, "top level")
+            raise FormatError.new("top level must be a mapping", file) unless data.kind_of?(Hash)
+
             format = data.fetch("format", FORMAT_VERSION)
             if format > FORMAT_VERSION
                 raise FormatError.new("format #{format} is newer than this loader (#{FORMAT_VERSION}); "\
                                       "update compat/autoproj_yaml.rb", file)
             end
-            data
+            moved = moved.select { |key, _| data.key?(key) }
+            moved.each { |key, target| ignore_key(file, "top level", key, target) }
+            data = data.reject { |key, _| moved.key?(key) } unless moved.empty?
+            check_keys(data, allowed, file, "top level")
         rescue Psych::SyntaxError => e
             raise FormatError.new(e.message, file)
         end
 
+        # Unknown keys are ignored (ignore_key) and left out of the returned
+        # hash
         def check_keys(hash, allowed, file, where)
             raise FormatError.new("#{where} must be a mapping", file) unless hash.kind_of?(Hash)
 
             unknown = hash.keys - allowed
-            unless unknown.empty?
-                raise FormatError.new("unknown key(s) #{unknown.join(', ')} in #{where}", file)
-            end
+            return hash if unknown.empty?
 
-            hash
+            unknown.each { |key| ignore_key(file, where, key) }
+            hash.select { |key, _| allowed.include?(key) }
+        end
+
+        # Records an unknown key (or one that moved to moved_to, another
+        # file) as ignored
+        def ignore_key(file, where, key, moved_to = nil)
+            message = if moved_to
+                          "#{key}: moved to #{moved_to}, ignored"
+                      else
+                          "unknown key #{key} in #{where}, ignored"
+                      end
+            @ignored_keys[[file, where, key.to_s]] ||= file ? "#{file}: #{message}" : message
+        end
+
+        # at_exit: the list of the ignored keys
+        def report_ignored_keys
+            @ignored_keys.each_value { |message| Autoproj.warn message }
         end
     end
 
